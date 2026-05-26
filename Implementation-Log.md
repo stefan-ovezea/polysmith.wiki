@@ -2,6 +2,140 @@
 
 This document tracks concrete implementation milestones as they land in the codebase.
 
+## 2026-05-27
+
+### Snap Engine Completion & Wiring
+
+**C++ snap engine (`snap_engine.cpp`):**
+- added `collect_intersection_candidates` — line-line and line-arc intersection detection with segment clamping
+- added `collect_quadrant_candidates` — 0°, 90°, 180°, 270° points on circles
+- added `collect_perpendicular_candidates` — cursor-to-line foot projection, clamped to segment
+- added `collect_tangent_candidates` — two tangent points per circle, cursor-outside-circle guard
+- added `collect_grid_candidates` — nearest grid-intersection snap (1.0-unit grid spacing)
+- wired all five new collectors into `resolve_snap()`, gated by the corresponding `SelectionFilter` flags
+
+**C++ wiring (`viewport.h`, `viewport.cpp`, `serialization.cpp`):**
+- added `std::vector<SnapCandidate> snap_candidates` to `ViewportState`
+- `build_viewport_state()` now pre-computes all position-independent snap targets (endpoints, midpoints, centers) from the active sketch, gated by the document's `SelectionFilter`
+- serialized `snap_candidates` as a JSON array in the viewport state payload, mirroring the `SnapCandidate` struct (kind, entity_id, point_id, local_x, local_y, label)
+
+**TypeScript (`ViewportPanel.tsx`, `types/ipc.ts`, `ipcSchema.ts`):**
+- added `SnapCandidateEntry` interface and updated `ViewportState` type
+- added `snap_candidates` to the Zod schema for viewport state validation
+- `sketchSnapCandidates` useMemo now prefers `viewport.snap_candidates` from the core when available; falls back to the legacy TS-side entity-walk builder when the core hasn't emitted candidates
+- candidates carry `endpointHostLineId` (endpoints) and `hostLineId` + `tValue` (midpoints) from the core's `entity_id` field, preserving the existing perpendicular-foot and midpoint-anchor tooling
+
+**Architecture impact:**
+- snap target enumeration is now owned by the C++ core and gated by the document's `SelectionFilter`
+- the TS panel's checkboxes reach the core through `update_selection_filter`; the core echoes the filter in `viewport_state.snap_candidates` and pre-filters candidates
+- dynamic position-dependent snaps (tangent, perpendicular, axis lock) remain in TS, gated by the same filter read from `localStorage`
+
+### Snap completeness — missing types added
+
+**SelectionFilter extended (`feature.h`):**
+- added `snap_grid_line` (lock to nearest grid line axis) and `snap_polar` (lock to polar angle increments)
+- added `polar_angle_degrees` (default 15°) to the filter struct
+
+**Pre-computed snap_candidates (`viewport.cpp`):**
+- added `quadrant` — 4 fixed points per circle (0°, 90°, 180°, 270°)
+- added `intersection` — all line-line and line-arc intersection points
+- added `grid_line` — grid-axis anchors for axis-lock snapping
+
+**Dynamic snap collectors (`snap_engine.cpp`):**
+- added `collect_grid_line_candidates` — locks cursor to nearest vertical or horizontal grid line
+- added `collect_polar_candidates` — locks cursor to nearest polar angle from a start point
+- updated `resolve_snap()` signature with optional `start_x`/`start_y` for polar snap computation
+
+**IPC + serialization (`app.cpp`, `serialization.cpp`):**
+- wired `snap_grid_line`, `snap_polar`, `polar_angle_degrees` through `update_selection_filter` command handler
+- serialized/deserialized new fields in document state and viewport state JSON
+
+**UI (`SelectionFilterPanel.tsx`):**
+- added Grid Line and Polar checkboxes with angle input (5°–90°, step 5°)
+- updated `SelectionFilter` interface with new fields
+
+### Dimension tool: point-to-point semantics
+
+**TS (`ViewportPanel.tsx`):**
+- clicking a line endpoint now stages the point and waits; clicking the
+  *other* endpoint of the same line creates a line-length dimension
+  (consistent with clicking the line body)
+- clicking a point then a different entity creates a point-to-point
+  distance: point→circle-center and point→polygon-center use the target's
+  center point; point→other-point uses point_distance
+- point→line-body still falls through to entity-to-entity (line_line_distance
+  or angle), since line midpoints don't have persistent point IDs
+- circle: first click stages the center point (no radius dimension created);
+  re-click the same circle to create its radius dimension; click a different
+  entity for two-entity distance
+- same-line endpoint clicks now work even when the second click hits the
+  line body rather than the endpoint sphere
+
+### Trim arc point-ID continuity fix
+
+**C++ (`sketch_feature.cpp`):**
+- fixed circle trim: the arc created from a trimmed circle now calls
+  `find_coincident_endpoint()` for both start and end positions, reusing
+  existing point IDs from touching lines/arcs instead of always generating
+  fresh IDs. This lets the profile loop detector chain arc edges with
+  their neighbouring lines, so 2-lines-1-arc closed shapes (common after
+  tangent-line + circle trim) are detected as extrudable profiles.
+
+### Circle-nearest snap
+
+**TS (`ViewportPanel.tsx`):**
+- added circle-nearest snap in `resolveSnappedSketchPoint()`: projects the cursor
+  radially onto the nearest circle's circumference. The nearest point is the
+  intersection of the center→cursor ray with the circle edge. Gated by
+  `snap_nearest` in the effective filter.
+
+**C++ (`snap_engine.cpp`):**
+- added `collect_circle_nearest_candidates` — same radial projection logic,
+  wired into `resolve_snap()` under the `snap_nearest` gate
+
+**i18n (`en.json`):**
+- added `snap.onCircle` = "On circle" label
+
+### Parallel snap + Alt-key object snap override
+
+**Parallel snap (`ViewportPanel.tsx`):**
+- added parallel-direction lock in `resolveSnappedSketchPoint()`: when
+  `snap_parallel` is on and a line draft is in progress, finds the nearest
+  existing line by angle and projects the cursor onto the parallel ray
+
+**Object Snap Override (`ViewportPanel.tsx`):**
+- Alt key inverts all snap toggles while held — disabled snap types become
+  active and enabled ones become inactive
+
+## 2026-05-26
+
+### Sweep v1
+
+- enhanced Sweep to resolve the selected path entity into a connected non-construction sketch line/arc chain, serialize ordered world-space path segments, and build curved/multi-segment sweeps with an OCCT pipe while preserving the existing straight-line prism path for legacy/simple sweeps
+- added a core-owned `sweep` feature with `SweepFeatureParameters` storing the source profile, source path entity, cached path world coordinates, sampled profile loops, and source sketch ids
+- implemented `sweep_profile`, `update_sweep_profile`, and `update_sweep_path` IPC commands for real OCCT preview geometry
+- wired swept solids through the body compiler and viewport mesh path, plus serialization, IPC builders/hooks/types/schemas, AI command validation, and English UI strings
+- added the Create > Sweep toolbar action, contextual Sweep panel, profile/path picking, timeline edit support, and dependency refresh that marks broken profile/path references with warnings instead of crashing
+- updated `IPC-Protocol` and `AI-CAD-Command-Language` with the new sweep commands and serialized feature parameters
+
+### Revolve v1
+
+- added a core-owned `revolve` feature with `RevolveFeatureParameters` storing the source profile, source axis line, cached axis world coordinates, sampled profile loops, and angle
+- implemented `revolve_profile`, `update_revolve_profile`, `update_revolve_axis`, and `update_revolve_angle` IPC commands for real OCCT preview geometry
+- wired revolved solids through the body compiler and viewport mesh path so they behave like other timeline-created bodies
+- added the Create > Revolve toolbar action, contextual Revolve panel, profile/axis picking, live angle preview, timeline edit support, IPC builders/hooks/types/schemas, AI command validation, and English UI strings
+- extended dependency tracking so profile sketch or axis sketch edits re-resolve the revolve when possible and mark `dependency_broken` with a warning when the source profile or axis line can no longer be rebuilt
+- updated `IPC-Protocol` and `AI-CAD-Command-Language` with the new revolve commands and serialized feature parameters
+
+### Loft v1
+
+- added a core-owned `loft` feature with `LoftFeatureParameters { sections[], ruled }`; sections store the source sketch/profile ids, plane frame, and sampled closed-loop profile points
+- implemented `loft_profiles`, `update_loft_profiles`, and `update_loft_ruled` IPC commands; v1 supports two or more closed sketch profiles without holes, creates a new body, and uses smooth transitions by default with a ruled toggle
+- wired loft solids through the native body compiler using OCCT `BRepOffsetAPI_ThruSections`, so viewport meshes and exports use the same compiled body path as other modeled solids
+- extended sketch dependency refresh so dimension edits on source sketches re-resolve loft section profiles where possible; when a source profile disappears, gains unsupported holes, or cannot rebuild, the loft is marked `dependency_broken` with a warning instead of silently producing stale geometry
+- added the Create > Loft toolbar action, floating contextual Loft panel, live smooth/ruled preview, timeline edit support, IPC builders/hooks/types/schemas, AI command validation, and English UI strings
+- updated `IPC-Protocol` and `AI-CAD-Command-Language` with the new loft commands and serialized feature parameters
+
 ## 2026-05-20
 
 ### Parametric Parameters & Dimension Formulas
@@ -316,6 +450,10 @@ When adding a new entity, grep `ipcSchema.ts` for the union literally and walk e
 - sketch integration: widened `is_origin_plane_reference` callsites (`select_reference`, `start_sketch_on_plane`) to a new `is_selectable_plane_reference(document, id)` predicate. When the user starts a sketch on a construction plane the core resolves the plane's frame and threads it into the sketch as `plane_frame`, so existing face-based-sketch machinery (profile detection on the frame, face-based extrudes, dimension placement) handles construction-plane sketches with no further changes.
 - parametric chain: `refresh_history_dependencies` now walks `construction_plane → sketch → extrude` in one pass. Editing the offset on a construction plane re-derives every downstream sketch's plane frame, and that propagates into the consuming extrude's `extrude_parameters.plane_frame` via the existing extrude-from-sketch step. End result: editing the construction plane's offset moves its sketches and their extruded bodies in lockstep, matching the request "if I make a plane, then I make sketches and then I go back to move the plane again, my sketch should move with the plane".
 - UI: new `Offset Plane` button in the Construct ribbon (replacing the disabled placeholder); new `OffsetPlanePanel` component (contextual modeling two-phase pending → active flow, debounced numeric input, Enter / Esc handlers). App-level state mirrors the fillet/chamfer pattern: clicking the button with no plane / face selected opens the panel in pending phase and the next plane / planar-face click in the viewport calls `create_offset_plane` with the currently-typed offset; an already-selected plane / face short-circuits straight to active phase. The panel's `sourceSummary` uses friendly names ("XY plane", "Top face", or the construction plane's user-facing label) per the AGENTS.md UI Copy Rules — internal ids never reach the user.
+- extended offset construction planes to accept sketch profiles as sources. `resolve_plane_source_frame` now resolves a profile id to its owning sketch plane, centered on the profile region, so both select-then-invoke and pending-panel profile clicks create parametric offset planes without adding a separate IPC command.
+- added Midplane and Tangent Plane construction tools. `ConstructionPlaneFeatureParameters` now carries a `plane_type` plus source id list so offset, midplane, and tangent planes share the same feature kind and viewport rendering path. New IPC commands `create_midplane` and `create_tangent_plane` create planes from two parallel plane-like sources or a body face tangent frame respectively; dependency refresh re-resolves their sources on recompute.
+- added Plane at Angle as another `construction_plane` variant. The feature stores a plane-like source, a linear axis source, and `angle_degrees`; the core re-resolves sketch-line axes and body line-edge axes during dependency refresh, then derives the cached frame by rotating the source normal around the axis. New IPC commands `create_angle_plane` and `update_angle_plane` drive the contextual Construct toolbar flow.
+- added the first Shell body-modifying feature. `ShellFeatureParameters` stores the target body, removed face ids, thickness, and pending flag; body compilation applies OCCT `BRepOffsetAPI_MakeThickSolid` against the current target shape and falls back to the unchanged body on offset failure. The Modify toolbar now opens a contextual Shell panel with pending face pick, live `update_shell_thickness`, `confirm_shell`, and cancel-through-undo.
 - hierarchy: `DocumentHierarchyPanel` gained a new `Construction` category between `Origin` and `Sketches`, listing every `construction_plane` feature with a parallelogram glyph (new `ConstructionPlaneIcon` in `header/ToolBarIcons.tsx`). Clicking a construction plane in the hierarchy dispatches `select_reference` (not `select_feature`) so it lights up in the viewport and the Sketch button enables. The Construction category participates in per-category visibility hides; the per-feature visibility toggle hides the construction plane in the viewport and any sketches anchored on it follow via the existing `hiddenSketchPlaneIds` grouping.
 - protocol / schema / docs: added the two new commands to `protocol/schema/commands.schema.json`, documented them and the new `viewport_state.reference_planes[].plane_frame` field in `IPC-Protocol`, and updated `findDependents` so deleting a construction plane (or any plane it sources from) surfaces a "this will break N downstream features" prompt. Round-trip serialization for `construction_plane_parameters` is symmetric with the other feature kinds; older `.polysmith` saves load cleanly because the field defaults to null.
 - v1 limitations (deliberate): no in-panel "Edit" entry from the timeline yet (the user undoes + redoes to revisit the offset for now); no Mid-plane / Axis / Point construct features (still placeholders); the panel's Cancel collapses to a single `undo()` which won't separately revert older live offset edits if the panel is reopened — acceptable because v1 only opens the panel during creation. All natural follow-ups.
@@ -1090,3 +1228,48 @@ Single file implementation in `ViewportPanel.tsx`:
 - HTML overlay div with blue/green border and translucent fill
 
 No TS regressions. No core changes needed.
+
+#### Bugfixes (2026-05-26)
+
+Three bugs fixed after initial implementation:
+
+1. **Point field-name mismatch.** The point-testing loop used snake_case
+   (`pt.position_x`, `pt.point_id`) but `SketchPointScene` uses camelCase
+   (`pt.position`, `pt.pointId`). Resolved to `undefined`, causing
+   `selected.push(undefined)` → `select_sketch_entity` without `entity_id`
+   → C++ threw "missing string field 'entity_id'". Fixed field names.
+   Additionally, the point loop was removed entirely — points are not
+   rectangle-selectable per CAD standard and use a different IPC path
+   (`pickSketchPoint`, not `selectSketchEntity`).
+
+2. **Coordinate-space mismatch.** The drag rectangle used viewport coords
+   (`event.clientX/Y`) but `projectWorldPointToViewport` returns
+   canvas-relative coords. Window-select (L→R) requires both endpoints
+   inside rect, which never matched with the offset. Fixed by offsetting
+   the rect by `renderer.domElement.getBoundingClientRect()`.
+
+3. **Serial batch select → parallel.** The batch callback looped
+   `await selectSketchEntity(id, additive)` serially — each call is 2 IPC
+   round-trips (select + getViewportState). For N entities that's 2N
+   round-trips, ~0.5 s per entity. Added `batchSelectSketchEntities` to
+   `useCadCore` that parallelizes all select commands via `Promise.all`
+  and sends one final `getViewportState`. Also added `documentRef` in
+  `ViewportPanel.tsx` so `handleContextMenu` always sees the latest
+  document state after a batch select.
+
+## Feature-Complete Extrude Parameter Model (2026-05-26)
+
+- upgraded extrude parameters from a single `depth` into a side-based model:
+  `extent_mode`, `side1`, optional `side2`, `thin`, `operation`, and
+  `intersect_result`, while keeping legacy `depth`, `mode`, and
+  `target_body_id` readable and writable
+- added `update_extrude_parameters` for full live-preview edits; existing
+  `update_extrude_depth`, `update_extrude_mode`, `update_extrude_target_body`,
+  and `update_extrude_profiles` remain shorthand compatibility paths
+- added core support for one-side, symmetric, two-side, per-side start offset,
+  per-side taper, thin closed profiles, thin open sketch line/arc chains,
+  Through All / To Object / To Next extent solving, Auto operation, and
+  Intersect mode
+- reworked the extrude floating panel into grouped controls for operation,
+  intersect result, extents, side settings, thin placement, and targets, with
+  timeline cancel restoring the complete saved extrude parameter snapshot

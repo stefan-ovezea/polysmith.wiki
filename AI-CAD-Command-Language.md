@@ -200,6 +200,8 @@ kinds currently include:
 - `cylinder`
 - `sketch`
 - `extrude`
+- `loft`
+- `revolve`
 - `fillet`
 - `chamfer`
 - `construction_plane`
@@ -681,9 +683,61 @@ Payload:
 - `ref-plane-yz`
 - `ref-plane-xz`
 - an existing construction plane feature ID
+- a sketch profile ID
 - a planar body face ID from `viewport_state.solid_faces[]`
 
-The offset is signed along the source plane normal.
+The offset is signed along the source plane normal. For sketch profiles, the
+source frame is the owning sketch plane centered on the profile region.
+
+#### `create_midplane`
+
+Creates a construction plane halfway between two parallel plane-like sources.
+
+Payload:
+
+```ts
+{
+  source_plane_ids: [string, string];
+}
+```
+
+Each source id follows the same rules as `create_offset_plane`. The two
+resolved frames must be parallel.
+
+#### `create_tangent_plane`
+
+Creates a construction plane tangent to a body face.
+
+Payload:
+
+```ts
+{
+  source_face_id: string;
+}
+```
+
+Use a face id from `viewport_state.solid_faces[]`. Curved faces are sampled at
+their representative midpoint; planar faces produce a coincident tangent plane.
+
+#### `create_angle_plane`
+
+Creates a construction plane rotated around a linear axis from a plane-like
+source.
+
+Payload:
+
+```ts
+{
+  source_plane_id: string;
+  source_axis_id: string;
+  angle_degrees: number;
+}
+```
+
+`source_plane_id` follows the same rules as `create_offset_plane`.
+`source_axis_id` may be a sketch line id or a linear body edge id from
+`viewport_state.edges[]`. The axis must be parallel to the source plane so the
+resulting construction plane can pivot around it.
 
 #### `update_offset_plane`
 
@@ -695,6 +749,19 @@ Payload:
 {
   feature_id: string;
   offset: number;
+}
+```
+
+#### `update_angle_plane`
+
+Updates the angle of an existing angle construction plane.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  angle_degrees: number;
 }
 ```
 
@@ -1513,12 +1580,29 @@ sketch.
 Payload:
 
 ```ts
+type ExtrudeSideParameters = {
+  extent_type: "distance" | "through_all" | "to_object" | "to_next";
+  distance: number;
+  start_offset: number;
+  taper_angle_degrees: number;
+  target_reference_id?: string;
+};
+
 {
   profile_id?: string;
   profile_ids?: string[];
+  open_entity_ids?: string[];
   depth: number;
-  mode?: "new_body" | "join" | "cut";
+  mode?: "new_body" | "join" | "cut" | "intersect";
   target_body_id?: string;
+  parameters?: {
+    operation?: "auto" | "new_body" | "join" | "cut" | "intersect";
+    extent_mode?: "one_side" | "symmetric" | "two_sides";
+    side1?: ExtrudeSideParameters;
+    side2?: ExtrudeSideParameters;
+    thin?: { enabled: boolean; thickness: number; placement: "center" | "inside" | "outside" };
+    intersect_result?: "replace_target" | "new_body";
+  };
 }
 ```
 
@@ -1527,7 +1611,10 @@ Rules:
 - Prefer `profile_ids` even for one profile.
 - `profile_id` is kept for legacy single-profile callers.
 - Multiple profiles must belong to the same sketch plane.
-- `mode` defaults to `new_body`.
+- `mode` defaults to `new_body`; `parameters.operation: "auto"` lets the
+  core infer New Body / Join / Cut while previewing.
+- `open_entity_ids` requires `parameters.thin.enabled = true` and currently
+  accepts connected sketch line / arc chains.
 - For `join` and `cut`, `target_body_id` is optional. If omitted, the core
   falls back to the most recent body when possible.
 - Use `viewport_state.bodies[]` to discover explicit target body IDs.
@@ -1543,8 +1630,9 @@ Payload:
 {
   face_id: string;
   depth: number;
-  mode?: "new_body" | "join" | "cut";
+  mode?: "new_body" | "join" | "cut" | "intersect";
   target_body_id?: string;
+  parameters?: { ...same extrude parameter fields as `extrude_profile` };
 }
 ```
 
@@ -1595,6 +1683,20 @@ Payload:
 
 Omit `target_body_id` to clear the explicit target.
 
+#### `update_extrude_parameters`
+
+Live-edits the complete extrude parameter object. Use this for feature-complete
+extrude editing instead of sending several shorthand commands.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  parameters: ExtrudeFeatureParameters;
+}
+```
+
 #### `update_extrude_profiles`
 
 Replaces the source profile set for an extrude.
@@ -1605,6 +1707,181 @@ Payload:
 {
   feature_id: string;
   profile_ids: string[];
+}
+```
+
+### Profile Loft
+
+#### `loft_profiles`
+
+Creates a new body by lofting through two or more sketch profiles in the
+provided order. This command does not require an active sketch.
+
+Payload:
+
+```ts
+{
+  profile_ids: string[];
+  ruled?: boolean;
+}
+```
+
+Rules:
+
+- Use two or more IDs from `feature_history[].sketch_parameters.profiles[]` or
+  `viewport_state.sketch_profiles[]`.
+- Profile order controls section order.
+- `ruled` defaults to `false` for a smooth transition; `true` creates straight
+  section-to-section transitions.
+- v1 supports closed profiles without holes. Profiles with `inner_loops[]` are
+  rejected so the core does not create ambiguous solids.
+- Loft always creates a new body; boolean join/cut is not supported yet.
+
+#### `update_loft_profiles`
+
+Replaces the source profile list for an existing loft while preserving its
+smooth/ruled setting.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  profile_ids: string[];
+}
+```
+
+#### `update_loft_ruled`
+
+Changes an existing loft between smooth and ruled transitions.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  ruled: boolean;
+}
+```
+
+### Profile Revolve
+
+#### `revolve_profile`
+
+Creates a new body by revolving one sketch profile around a sketch line axis.
+This command does not require an active sketch.
+
+Payload:
+
+```ts
+{
+  profile_id: string;
+  axis_entity_id: string;
+  angle_degrees?: number;
+}
+```
+
+Rules:
+
+- Use a profile ID from `feature_history[].sketch_parameters.profiles[]` or
+  `viewport_state.sketch_profiles[]`.
+- Use a sketch line ID for `axis_entity_id`; the axis may come from a different
+  sketch than the profile.
+- `angle_degrees` defaults to `360` and must be greater than `0` and no more
+  than `360`.
+- Revolve always creates a new body; boolean join/cut is not supported yet.
+
+#### `update_revolve_profile`
+
+Replaces the source profile for an existing revolve while preserving its axis
+and angle.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  profile_id: string;
+}
+```
+
+#### `update_revolve_axis`
+
+Replaces the axis line for an existing revolve while preserving its profile and
+angle.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  axis_entity_id: string;
+}
+```
+
+#### `update_revolve_angle`
+
+Changes an existing revolve angle in degrees for live preview or timeline edit.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  angle_degrees: number;
+}
+```
+
+### Profile Sweep
+
+#### `sweep_profile`
+
+Creates a new body by sweeping one closed sketch profile along a sketch path.
+This command does not require an active sketch.
+
+Payload:
+
+```ts
+{
+  profile_id: string;
+  path_entity_id: string;
+}
+```
+
+Rules:
+
+- Use a profile ID from `feature_history[].sketch_parameters.profiles[]` or
+  `viewport_state.sketch_profiles[]`.
+- Use a sketch line or arc ID for `path_entity_id`; the path may come from a
+  different sketch than the profile.
+- The core resolves the connected non-construction line/arc chain containing
+  `path_entity_id`. Branched or disconnected paths are rejected.
+- Sweep always creates a new body.
+
+#### `update_sweep_profile`
+
+Replaces the source profile for an existing sweep while preserving its path.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  profile_id: string;
+}
+```
+
+#### `update_sweep_path`
+
+Replaces the path seed entity for an existing sweep while preserving its
+profile. The same connected-chain resolution rules apply.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  path_entity_id: string;
 }
 ```
 
@@ -1721,6 +1998,48 @@ Payload:
 }
 ```
 
+#### `create_shell`
+
+Creates a shell preview/feature from a selected body face. The selected face is
+removed as the shell opening.
+
+Payload:
+
+```ts
+{
+  face_id: string;
+  thickness: number;
+}
+```
+
+`face_id` must come from `viewport_state.solid_faces[]`. `thickness` must be
+positive and is applied inward.
+
+#### `update_shell_thickness`
+
+Changes a shell thickness.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  thickness: number;
+}
+```
+
+#### `confirm_shell`
+
+Confirms a shell feature.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+}
+```
+
 ### Project Into Sketch
 
 Projection commands require an active sketch. They copy or live-link body
@@ -1814,9 +2133,13 @@ Parameter fields:
 - `box_parameters: { width, height, depth } | null`
 - `cylinder_parameters: { radius, height } | null`
 - `extrude_parameters: ExtrudeFeatureParameters | null`
-- `fillet_parameters: { target_body_id, edge_ids, radius } | null`
-- `chamfer_parameters: { target_body_id, edge_ids, distance } | null`
-- `construction_plane_parameters: { source_plane_id, offset, plane_frame } | null`
+- `loft_parameters: { ruled, sections[] } | null`
+- `revolve_parameters: { sketch_feature_id, profile_id, axis_sketch_feature_id, axis_entity_id, axis_start_x, axis_start_y, axis_start_z, axis_end_x, axis_end_y, axis_end_z, angle_degrees } | null`
+- `sweep_parameters: { sketch_feature_id, profile_id, path_sketch_feature_id, path_entity_id, path_start_x, path_start_y, path_start_z, path_end_x, path_end_y, path_end_z, path_segments[] } | null`
+- `fillet_parameters: { target_body_id, edge_ids, radius, is_pending } | null`
+- `chamfer_parameters: { target_body_id, edge_ids, distance, is_pending } | null`
+- `shell_parameters: { target_body_id, removed_face_ids, thickness, is_pending } | null`
+- `construction_plane_parameters: { plane_type, source_plane_id, source_plane_ids, source_axis_id, offset, angle_degrees, plane_frame } | null`
 - `sketch_parameters: SketchFeatureParameters | null`
 
 ### Sketch Parameters
@@ -2191,6 +2514,15 @@ this:
   `new_body`, `join`, or `cut`.
 - Update extrudes with `update_extrude_depth`, `update_extrude_mode`,
   `update_extrude_target_body`, and `update_extrude_profiles`.
+- Loft sketch profiles with `loft_profiles { profile_ids, ruled? }`; update
+  lofts with `update_loft_profiles` and `update_loft_ruled`.
+- Revolve one sketch profile around one sketch line with
+  `revolve_profile { profile_id, axis_entity_id, angle_degrees? }`; update
+  revolves with `update_revolve_profile`, `update_revolve_axis`, and
+  `update_revolve_angle`.
+- Sweep one sketch profile along one sketch line with
+  `sweep_profile { profile_id, path_entity_id }`; update sweeps with
+  `update_sweep_profile` and `update_sweep_path`.
 - Read `viewport_state.bodies[]` for boolean targets.
 - Read `viewport_state.solid_faces[]` for face sketches and copy `plane_frame`.
 - Read `viewport_state.edges[]` for body fillet/chamfer.
