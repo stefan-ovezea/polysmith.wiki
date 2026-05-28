@@ -39,7 +39,56 @@ This document tracks concrete implementation milestones as they land in the code
 - Created `polysmith/help/dimension.md` — full reference for the Dimension tool (single-entity, two-entity, placement, editing, expressions).
 - Updated `apps/desktop-ui/src/lib/help-index.ts` dimension entry with correct shortcuts and sections.
 
+### Windows Build Fixes
+
+The project was bootstrapped and built successfully on Windows (MSVC 14.44, NMake).
+Several cross-platform issues were fixed:
+
+**FreeType submodule** — FreeType 2.14.3 is now a first-class git submodule at
+`third_party/freetype` (pinned to tag `VER-2-14-3` from `gitlab.freedesktop.org`).
+The configure script (`scripts/configure-occt.mjs`) builds it into `third_party/freetype-build`
+and installs to `third_party/freetype-install`, then links OCCT against it via
+`-D3RDPARTY_FREETYPE_DIR`. The old manually-placed `third_party/occt/freetype-2.14.3/`
+was removed. Run `pnpm deps:sync` to initialize the submodule.
+
+**OCCT `const char*` → `const unsigned char*`** (`third_party/occt/src/StdPrs/StdPrs_BRepFont.cxx:460`) —
+FreeType 2.14.3 declares `FT_Outline::tags` as `unsigned char*`, but OCCT 7.8 assigned it to
+`const char*`. MSVC rejects the implicit conversion. Fixed to match the actual type.
+Upstream OCCT fixed this in commit `7236e83d` (landed on `master`/`OCCT-7.9+` but not `OCCT-7.8`).
+
+**`M_PI` undeclared** (`native/cad-core/CMakeLists.txt`) — MSVC doesn't define `M_PI` in `<cmath>`
+without `_USE_MATH_DEFINES`. Added `add_compile_definitions(_USE_MATH_DEFINES)` for MSVC builds.
+
+**Binary output path** (`native/cad-core/CMakeLists.txt`) — MSBuild places binaries in
+`build/Debug/` by default. Added `CMAKE_RUNTIME_OUTPUT_DIRECTORY` to put them directly
+in `build/`, and updated `build.rs` default path to `build/Debug/cad_core`.
+
+**OCCT DLL PATH** (`apps/desktop-ui/src-tauri/src/cad_core.rs`) — At runtime, `cad_core.exe`
+needs OCCT DLLs from `third_party/occt-install/win64/vc14/bin`. The Tauri spawn code now
+prepends this directory to `PATH` for the child process on Windows.
+
+**`windows_sys::BOOL`** (`apps/desktop-ui/src-tauri/src/orca_slicer.rs`) — In `windows-sys` 0.61.x,
+`BOOL` moved from `Win32::Foundation` to `core::BOOL`. Updated the import.
+
 ## 2026-05-27
+
+### 3D Move Timeline Feature
+
+- added a semantic native `move` feature with `target_body_id`, local X/Y/Z
+  translation, local X/Y/Z rotation, and `is_pending` parameters
+- body replay now resolves the target compiled body, computes a pre-move
+  bounding-box-center pivot, applies fixed-order local X/Y/Z rotations plus
+  local translation, preserves the body id, and updates the emitted local frame
+- added `create_move`, `update_move_parameters`, and `confirm_move` IPC commands
+  plus save/load, TypeScript, Zod, and AI command validation/prompt coverage
+- extended `viewport_state.bodies[]` with current body center, bounds size, and
+  local-frame axes so the desktop UI can place a 3D transform manipulator
+- enabled the Modify ribbon Move tool with the standard contextual flow:
+  preselected body or pick-body pending panel, right-side numeric transform
+  panel, live core preview, confirm/cancel, and timeline edit restore
+- added themed viewport move helpers: local-axis translation handles, a free
+  center handle, and local-axis rotation rings; drags are RAF-coalesced and go
+  through `update_move_parameters`
 
 ### Snap Engine Completion & Wiring
 
@@ -494,6 +543,13 @@ When adding a new entity, grep `ipcSchema.ts` for the union literally and walk e
 - hierarchy: `DocumentHierarchyPanel` gained a new `Construction` category between `Origin` and `Sketches`, listing every `construction_plane` feature with a parallelogram glyph (new `ConstructionPlaneIcon` in `header/ToolBarIcons.tsx`). Clicking a construction plane in the hierarchy dispatches `select_reference` (not `select_feature`) so it lights up in the viewport and the Sketch button enables. The Construction category participates in per-category visibility hides; the per-feature visibility toggle hides the construction plane in the viewport and any sketches anchored on it follow via the existing `hiddenSketchPlaneIds` grouping.
 - protocol / schema / docs: added the two new commands to `protocol/schema/commands.schema.json`, documented them and the new `viewport_state.reference_planes[].plane_frame` field in `IPC-Protocol`, and updated `findDependents` so deleting a construction plane (or any plane it sources from) surfaces a "this will break N downstream features" prompt. Round-trip serialization for `construction_plane_parameters` is symmetric with the other feature kinds; older `.polysmith` saves load cleanly because the field defaults to null.
 - v1 limitations (deliberate): no in-panel "Edit" entry from the timeline yet (the user undoes + redoes to revisit the offset for now); no Mid-plane / Axis / Point construct features (still placeholders); the panel's Cancel collapses to a single `undo()` which won't separately revert older live offset edits if the panel is reopened — acceptable because v1 only opens the panel during creation. All natural follow-ups.
+
+### Construction Axes and Points (v1)
+
+- added `construction_axis` and `construction_point` feature kinds. Axes are created from sketch lines or straight body edges; points are created from sketch points or body vertices. Both feature kinds store their source id plus cached world-space geometry for rendering.
+- dependency refresh re-resolves construction-axis and construction-point sources against the live prefix history. Missing / changed sources mark the feature `dependency_broken` and keep the last cached geometry instead of crashing or trusting stale topology.
+- viewport protocol now emits construction axes through `reference_axes[]` with `axis: "custom"` and emits construction points through `reference_points[]`. The hierarchy lists planes, axes, and points together under Construction, with per-feature visibility preserved.
+- UI: the Construct ribbon Axis and Point placeholders are now active contextual pick tools. Axis accepts body edges and sketch lines; Point accepts body vertices and sketch points.
 
 ### Modal Project Tool (face / edge / vertex)
 
@@ -1310,3 +1366,176 @@ Three bugs fixed after initial implementation:
 - reworked the extrude floating panel into grouped controls for operation,
   intersect result, extents, side settings, thin placement, and targets, with
   timeline cancel restoring the complete saved extrude parameter snapshot
+
+## Screws / Holes / Threading Foundation (2026-05-27)
+
+- added semantic native feature kinds for `hole`, `helix`, `thread`, and
+  `fastener`, with JSON serialization and IPC commands for create/update/confirm
+  flows
+- implemented first-pass core-owned Hole: planar face source, local center,
+  simple / counterbore / countersink / spotface parameters, blind / through-all
+  extent, cosmetic thread metadata, and boolean cut preview through the body
+  compiler
+- added dependency refresh for holes and helices: hole source faces re-resolve
+  against the current body shape, helix axis sources re-resolve against sketch
+  lines / construction axes / straight body edges, and failures degrade via
+  `dependency_broken`
+- added sampled construction helix viewport payloads in `viewport_state.helices[]`
+  and a lightweight renderer path using theme construction colors
+- exposed the Hole tool in the Create toolbar with the contextual workflow:
+  select/invoke or invoke/select planar face, edit the floating panel, confirm or
+  cancel with undo
+- staged thread and fastener semantics without claiming modeled thread booleans
+  are complete; modeled thread generation will build on the helix + sweep path
+
+### Fastener Standards Pass (2026-05-27)
+
+- added metric and imperial hole standard tables for common workshop sizes,
+  covering metric M2-M12 and UNC/UNF imperial entries from small numbered
+  screws through 1/2 inch
+- extended `hole_parameters` with `standard`, `standard_size`, `hole_fit`,
+  `thread_pitch`, `major_diameter`, and `minor_diameter` so saved files preserve
+  the user’s standard-driven intent instead of only the resulting drill diameter
+- updated the Hole panel with Custom / Metric / Imperial preset controls plus
+  Clearance / Tap drill / Threaded fit selection; choosing a preset updates the
+  drill diameter, counterbore, countersink, and cosmetic thread metadata
+
+### Helix UI Pass (2026-05-27)
+
+- exposed the core-owned Helix feature in the Construct toolbar with the same
+  contextual workflow as the other construction tools: invoke/select or
+  select/invoke an axis source, edit a floating panel, confirm to keep or cancel
+  to undo the created feature
+- allowed helix axis picking from inactive sketch lines and straight body edges;
+  preselected construction-axis features can also seed the helix
+- added live panel controls for radius, pitch, height, handedness, and start
+  angle, all driven through `update_helix_parameters`
+
+### Thread UI Pass (2026-05-27)
+
+- exposed the semantic Thread feature in the Create toolbar with contextual
+  body-target and axis-source picking
+- added a floating Thread panel for external/internal mode, metric/imperial
+  standard presets, size, diameter, pitch, length, start offset, handedness, and
+  cosmetic representation
+- kept modeled thread generation disabled in the UI until the helical
+  sweep/boolean path is robust enough to generate real thread geometry
+- added dependency refresh for thread target bodies and axis sources so broken
+  references surface as `dependency_broken` warnings instead of stale metadata
+
+### Fastener UI Pass (2026-05-27)
+
+- exposed the semantic Fastener feature in the Create toolbar as an immediate
+  core-owned generator with a live floating edit panel
+- added metric / imperial / custom size controls, diameter, length, thread
+  length, head type, and drive type fields driven through
+  `update_fastener_parameters`
+- kept thread and drive details as cosmetic/metadata for now; the native shape
+  currently creates the shaft and head plus a lightweight cosmetic thread curve
+  while modeled threads and recess geometry remain staged behind the thread
+  modeling path
+- added timeline edit support so existing fastener parameters can be reopened
+  and cancelled back to their original values
+
+### Cosmetic Thread Fixes (2026-05-27)
+
+- fixed flat/countersunk fastener heads so the cone widens away from the shank
+  instead of appearing inverted
+- added viewport cosmetic thread helices for semantic `thread` features and
+  fasteners that use cosmetic thread representation
+- rendered helix/reference thread curves above solid geometry so cosmetic
+  threads remain visible as visual markers instead of hidden metadata
+
+### Modeled Fastener Thread First Pass (2026-05-27)
+
+- added a modeled thread representation path for generated fasteners that
+  cuts a V-profile external helical groove with OCCT pipe geometry into the
+  shaft body
+- kept cosmetic threads as the default for speed and compatibility, while the
+  Fastener panel now lets users switch between cosmetic and modeled thread
+  representations
+- left drive recess geometry staged for a later pass; standalone body Thread
+  booleans are handled in the modeled Thread feature pass below
+
+### Modeled Thread Feature Pass (2026-05-27)
+
+- enabled the standalone Thread panel's representation picker so users can
+  choose Cosmetic or Modeled for a selected target body and axis source
+- wired modeled Thread features through the native body compiler as a
+  target-body modification: the compiler re-resolves the selected axis, builds
+  a V-profile helical cutter, and cuts it from the target body
+- kept cosmetic threads as lightweight viewport helices and preserved graceful
+  fallback behavior when axis resolution or OCCT booleans fail
+
+### Threading Completion Pass (2026-05-27)
+
+- threaded holes now support the same cosmetic / modeled representation choice:
+  cosmetic holes emit a viewport helix and modeled holes cut an internal
+  V-profile helical groove after the drill hole
+- generated fasteners now persist pitch and minor diameter alongside major
+  diameter so standard-selected fastener threads are data-driven instead of
+  diameter-estimated
+- hex-socket and Phillips drive options now cut simple recess geometry into
+  generated fastener heads instead of remaining metadata-only
+- attempted to replace the fastener modeled-thread groove-cut experiment with
+  an explicit faceted external thread shaft; manual QA later showed this path
+  is still bugged and not production-ready
+
+### Known Issue: Modeled Thread Geometry (2026-05-27)
+
+- modeled thread geometry is currently experimental and visibly incorrect in
+  manual QA. Generated fastener threads can lose the helical shaft, split into
+  detached pieces, or export as incomplete screw geometry.
+- cosmetic threads and semantic thread metadata are the reliable path for now.
+  Treat modeled fastener threads, standalone modeled thread cuts, and modeled
+  threaded holes as known-buggy until the native thread kernel is reworked.
+- the follow-up should replace the current ad hoc pipe/cutter/faceted attempts
+  with one robust core-owned thread construction path, validated against
+  viewport display and exported STL/STEP geometry.
+
+### Materials / Color Overrides (2026-05-27)
+
+- added document-scoped appearance overrides for body and face colors. Body
+  colors are keyed by body/root feature id; face colors store the emitted face
+  id plus an appearance signature so the core does not blindly trust only a
+  face index after recompute.
+- added `set_body_color`, `set_face_color`, `clear_body_color`,
+  `clear_face_color`, and `clear_appearance_overrides` IPC commands, with
+  `.polysmith` save/load round-tripping under `document_state.appearance`.
+- extended viewport payloads with optional `appearance_color` on meshes, legacy
+  body primitives, and solid faces. The renderer keeps theme body colors as the
+  default and applies custom colors only when an override resolves; face colors
+  render above body colors.
+- added a top-bar Materials popover with Body / Face paint modes, quick color
+  swatches, HSV-style picker controls, hex input, apply, clear selected, and
+  clear all actions.
+
+### Body Context Move / Copy (2026-05-27)
+
+- added a core-owned `body_copy` timeline feature and `create_body_copy` IPC
+  command. Copies re-resolve their source body on recompute, emit a new body
+  under the copy feature id, preserve the source local frame, and degrade with a
+  dependency warning if the source disappears.
+- added Move and Copy entries to body context menus in both the viewport and
+  hierarchy. Copy creates the duplicate in place and immediately opens the Move
+  panel/gizmo for placement.
+- split body copy into linked and independent modes. Linked copies keep
+  re-resolving the source body and show the source name in muted hierarchy text;
+  independent copies store a frozen core shape snapshot and do not update when
+  the source changes.
+- added an irreversible-by-design Unlink action for linked body copies. The UI
+  shows it only for linked copies, asks for confirmation, and the core converts
+  the copy into a standalone snapshot while preserving normal undo support.
+
+### Dimension Visual Snap Preview (2026-05-27)
+
+- added UI-only muted relation previews while placing sketch dimensions near
+  eligible second entities: parallel line distance, shared-endpoint line angle,
+  and line-circle distance. The preview respects the existing sketch selection
+  and snap filters and is rendered as non-pickable Three.js geometry.
+- made the relation preview take precedence over the temporary unary dimension
+  placement so the two visuals do not flicker against each other.
+- added `update_sketch_dimension_label_position` and optional sketch-local
+  dimension label placement metadata so confirmed dimension label placement can
+  persist in `.polysmith` files. The first core rendering pass applies saved
+  placement to line-line and circle-line distance dimensions.
