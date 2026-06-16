@@ -189,6 +189,15 @@ Important fields for an agent:
   selected_sketch_profile_ids: string[];
   timeline_cursor: number | null;
   feature_history: FeatureEntry[];
+  appearance: {
+    body_colors: { body_id: string; color: string }[];
+    face_colors: {
+      face_id: string;
+      owner_body_id: string;
+      signature: string;
+      color: string;
+    }[];
+  };
 }
 ```
 
@@ -202,6 +211,8 @@ kinds currently include:
 - `extrude`
 - `loft`
 - `revolve`
+- `sweep`
+- `move`
 - `fillet`
 - `chamfer`
 - `construction_plane`
@@ -238,9 +249,14 @@ geometry. Important arrays:
 - `sketch_lines[]`, `sketch_circles[]`, `sketch_arcs[]`, `sketch_points[]`
 - `sketch_dimensions[]`, `sketch_constraints[]`
 - `sketch_profiles[]`: selectable closed regions for extrusion
-- `bodies[]`: body IDs for boolean target selection
+- `bodies[]`: body IDs plus `center`, `size`, and `local_frame` for boolean target selection and body-local manipulators
 - `meshes[]`: triangulated body geometry
 - `cut_previews[]`: live cut preview geometry
+
+Body primitives, `solid_faces[]`, and `meshes[]` may include
+`appearance_color: "#RRGGBB" | null`. When present, the UI renders that custom
+document color instead of the current theme body color. Face colors take
+precedence over body colors.
 
 Reference plane IDs:
 
@@ -265,7 +281,7 @@ Response to `save_document`.
 
 ### `document_exported`
 
-Response to `export_document` and `export_document_stl`.
+Response to `export_document`, `export_document_stl`, and `export_body_stl`.
 
 ```ts
 {
@@ -426,6 +442,21 @@ Payload:
 ```ts
 {
   file_path: string;
+}
+```
+
+Returns `document_exported` with `format: "stl"`.
+
+#### `export_body_stl`
+
+Exports one compiled body as binary STL. Use this for user-facing mesh export.
+
+Payload:
+
+```ts
+{
+  file_path: string;
+  body_id: string;
 }
 ```
 
@@ -661,6 +692,43 @@ Payload:
 }
 ```
 
+#### `set_body_color`
+
+Applies an opaque document color to a body from `viewport_state.bodies[]`.
+
+Payload:
+
+```ts
+{
+  body_id: string;
+  color: "#RRGGBB";
+}
+```
+
+#### `set_face_color`
+
+Applies an opaque document color to a face from `viewport_state.solid_faces[]`.
+The core stores the face id plus a geometry signature and only reuses the color
+while the face still resolves to the same topology.
+
+Payload:
+
+```ts
+{
+  face_id: string;
+  color: "#RRGGBB";
+}
+```
+
+#### Appearance Clear Commands
+
+- `clear_body_color { body_id }`
+- `clear_face_color { face_id }`
+- `clear_appearance_overrides {}`
+
+All return `document_state`; send `get_viewport_state` afterwards to render the
+updated colors.
+
 ### Construction Planes
 
 #### `create_offset_plane`
@@ -738,6 +806,232 @@ Payload:
 `source_axis_id` may be a sketch line id or a linear body edge id from
 `viewport_state.edges[]`. The axis must be parallel to the source plane so the
 resulting construction plane can pivot around it.
+
+#### `create_construction_axis`
+
+Creates a construction axis from a linear source.
+
+Payload:
+
+```ts
+{
+  source_id: string;
+}
+```
+
+`source_id` may be a sketch line id or a straight body edge id from
+`viewport_state.edges[]`. Curved / unsupported edges are rejected by the core.
+
+#### `create_construction_point`
+
+Creates a construction point from a point-like source.
+
+Payload:
+
+```ts
+{
+  source_id: string;
+}
+```
+
+`source_id` may be a sketch point id or a body vertex id from
+`viewport_state.vertices[]`.
+
+#### `create_hole`
+
+Creates a semantic hole feature on a planar body face.
+
+Payload:
+
+```ts
+{
+  face_id: string;
+  center_x: number;
+  center_y: number;
+  center_z: number;
+  hole_type?: "simple" | "counterbore" | "countersink" | "spotface";
+  extent_type?: "blind" | "through_all";
+  standard?: "custom" | "metric" | "imperial";
+  standard_size?: string;
+  hole_fit?: "clearance" | "tap_drill" | "threaded";
+  diameter?: number;
+  depth?: number;
+  counterbore_diameter?: number;
+  counterbore_depth?: number;
+  countersink_diameter?: number;
+  countersink_angle_degrees?: number;
+  thread_enabled?: boolean;
+  thread_spec?: string;
+  thread_pitch?: number;
+  major_diameter?: number;
+  minor_diameter?: number;
+  thread_depth?: number;
+  thread_representation?: "cosmetic" | "modeled";
+}
+```
+
+The core owns the boolean cut and stores the semantic hole parameters in
+`feature_history[].hole_parameters`. Cosmetic threaded holes emit a lightweight
+thread curve. Modeled threaded holes are experimental/known-buggy and should
+not be used when reliable production geometry is required. Face references are
+re-resolved during dependency refresh; failed resolution marks the feature
+`dependency_broken`.
+
+#### `update_hole_parameters`
+
+Live-edits an existing hole feature.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+  parameters: Record<string, unknown>;
+}
+```
+
+Call `confirm_hole { feature_id }` after the contextual panel is accepted.
+
+#### `create_helix`
+
+Creates a construction helix from a linear axis source. The axis source can be a
+sketch line id, a construction-axis feature id, or a straight body edge id.
+
+Payload:
+
+```ts
+{
+  axis_source_id: string;
+  radius?: number;
+  pitch?: number;
+  height?: number;
+  handedness?: "left" | "right";
+  start_angle_degrees?: number;
+}
+```
+
+The core samples the helix into `viewport_state.helices[]` and re-resolves the
+axis source on recompute. If the source disappears or is no longer linear, the
+feature degrades with `dependency_broken` instead of storing a stale topology
+index.
+
+#### `create_thread`
+
+Creates a semantic thread feature. Cosmetic representation stores thread
+metadata and emits a lightweight cosmetic thread curve. Modeled representation
+is experimental/known-buggy and should be treated as a future fix area rather
+than reliable production geometry.
+The target is a body id and the axis source is a sketch line, construction-axis
+feature, or straight body edge.
+
+Payload:
+
+```ts
+{
+  target_body_id: string;
+  axis_source_id: string;
+  mode?: "external" | "internal";
+  standard?: "custom" | "metric" | "imperial";
+  size?: string;
+  pitch?: number;
+  length?: number;
+  representation?: "cosmetic" | "modeled";
+}
+```
+
+Use `update_thread_parameters { feature_id, parameters }` for live edits and
+`confirm_thread { feature_id }` to finish the pending feature. If the target
+body or axis source stops resolving during recompute, the feature degrades with
+`dependency_broken` instead of trusting stale topology.
+
+#### `create_fastener`
+
+Creates a semantic fastener body. Cosmetic thread representation emits a
+lightweight thread curve. Modeled thread representation is experimental/
+known-buggy and can currently produce invalid or incomplete threaded shafts in
+viewport/export.
+Hex-socket and Phillips drive types cut simple recess geometry into the
+generated head.
+
+Payload:
+
+```ts
+{
+  standard?: "metric" | "imperial" | "custom";
+  size?: string;
+  diameter?: number;
+  minor_diameter?: number;
+  pitch?: number;
+  length?: number;
+  thread_length?: number;
+  head_type?: "socket_head" | "button_head" | "flat" | "hex_bolt";
+  drive_type?: "none" | "hex_socket" | "phillips";
+  thread_representation?: "cosmetic" | "modeled";
+}
+```
+
+#### `create_move`
+
+Creates a semantic 3D Move timeline feature for one body. The target must be a
+body id from `viewport_state.bodies[]`. Translation components are millimeters
+in the body's local frame. Rotation components are degrees around the current
+pre-move body bounding-box center, applied in fixed X -> Y -> Z order.
+
+Payload:
+
+```ts
+{
+  target_body_id: string;
+  translation_x?: number;
+  translation_y?: number;
+  translation_z?: number;
+  rotation_x_degrees?: number;
+  rotation_y_degrees?: number;
+  rotation_z_degrees?: number;
+}
+```
+
+Use `update_move_parameters { feature_id, parameters }` for live preview and
+`confirm_move { feature_id }` after the contextual panel is accepted. If the
+target body disappears during recompute, the Move feature degrades with
+`dependency_broken` instead of trusting stale topology.
+
+#### `create_body_copy`
+
+Creates a core-owned `body_copy` timeline feature from an existing body id. In
+`linked` mode the copy replays from the source body on recompute. In
+`standalone` mode the core stores a frozen shape snapshot so later source edits
+do not change the copy. The new body is emitted under the copy feature id,
+starts in the same position and local frame as the source, and can be followed
+by `create_move` to place it.
+
+Payload:
+
+```ts
+{
+  source_body_id: string;
+  copy_mode?: "linked" | "standalone";
+}
+```
+
+If the source body disappears during recompute, linked copies degrade with
+`dependency_broken` instead of keeping a stale shape reference. Standalone
+copies remain valid from their stored snapshot.
+
+#### `unlink_body_copy`
+
+Converts a linked body copy into an independent copy by storing a frozen core
+shape snapshot and changing the copy feature's `copy_mode` to `"standalone"`.
+Use only on `body_copy` features whose `body_copy_parameters.copy_mode` is
+`"linked"`.
+
+Payload:
+
+```ts
+{
+  feature_id: string;
+}
+```
 
 #### `update_offset_plane`
 
@@ -1425,6 +1719,21 @@ Payload:
 }
 ```
 
+#### `update_sketch_dimension_label_position`
+
+Stores presentation-only label placement for a sketch dimension in sketch-local
+coordinates. This does not change the solved dimension value.
+
+Payload:
+
+```ts
+{
+  dimension_id: string;
+  label_x: number;
+  label_y: number;
+}
+```
+
 #### `update_sketch_dimension_display`
 
 Toggles a circle dimension between radius and diameter display.
@@ -1596,7 +1905,7 @@ type ExtrudeSideParameters = {
   mode?: "new_body" | "join" | "cut" | "intersect";
   target_body_id?: string;
   parameters?: {
-    operation?: "auto" | "new_body" | "join" | "cut" | "intersect";
+    operation?: "new_body" | "join" | "cut" | "intersect";
     extent_mode?: "one_side" | "symmetric" | "two_sides";
     side1?: ExtrudeSideParameters;
     side2?: ExtrudeSideParameters;
@@ -1611,8 +1920,16 @@ Rules:
 - Prefer `profile_ids` even for one profile.
 - `profile_id` is kept for legacy single-profile callers.
 - Multiple profiles must belong to the same sketch plane.
-- `mode` defaults to `new_body`; `parameters.operation: "auto"` lets the
-  core infer New Body / Join / Cut while previewing.
+- With `mode: "new_body"`, each selected profile creates its own body.
+- With untargeted `mode: "join"`, touching profiles are grouped into one body
+  while separated profile groups become separate bodies. The feature keeps
+  `operation: "join"` for editing, but compiles as `mode: "new_body"` because
+  there is no existing target body.
+- With `mode: "cut"`, `mode: "intersect"`, or a targeted `join`, the selected
+  profiles stay in one feature so the boolean target remains explicit.
+- If `mode` is omitted, the core chooses automatically: Join when the
+  extrusion touches an existing body or selected profiles touch each other,
+  Cut when it overlaps an existing body, otherwise New Body.
 - `open_entity_ids` requires `parameters.thin.enabled = true` and currently
   accepts connected sketch line / arc chains.
 - For `join` and `cut`, `target_body_id` is optional. If omitted, the core
@@ -2139,6 +2456,7 @@ Parameter fields:
 - `fillet_parameters: { target_body_id, edge_ids, radius, is_pending } | null`
 - `chamfer_parameters: { target_body_id, edge_ids, distance, is_pending } | null`
 - `shell_parameters: { target_body_id, removed_face_ids, thickness, is_pending } | null`
+- `move_parameters: { target_body_id, translation_x, translation_y, translation_z, rotation_x_degrees, rotation_y_degrees, rotation_z_degrees, is_pending } | null`
 - `construction_plane_parameters: { plane_type, source_plane_id, source_plane_ids, source_axis_id, offset, angle_degrees, plane_frame } | null`
 - `sketch_parameters: SketchFeatureParameters | null`
 
@@ -2475,6 +2793,18 @@ After non-construction closed geometry:
 
 ## Gotchas
 
+- Gridfinity is available through the bundled plugin, not as native-core
+  Gridfinity commands. Use the plugin SDK/command helpers so the command
+  includes both the plugin-owned `parameters` JSON and the generic `geometry`
+  recipe required by `create_plugin_feature` / `update_plugin_feature`.
+  `tapered_rounded_box` plugin geometry may include `top_width`, `top_depth`,
+  `top_radius`, `top_offset_x`, and `top_offset_y` for lofted profiles.
+  `profile_extrude` plugin geometry may include a `profile_plane` (`xy`, `xz`,
+  or `yz`), `profile_points: [{u, v}]`, and `extrude_x` / `extrude_y` /
+  `extrude_z` for generic profile solids.
+  `rounded_rect_profile_sweep` plugin geometry may include a `yz` profile and
+  `path_width`, `path_depth`, and `path_radius` for generic rounded-path
+  profile sweeps.
 - `select_*` commands are not required before modeling commands that accept
   explicit IDs.
 - `extrude_profile` accepts profiles from finished sketches.
